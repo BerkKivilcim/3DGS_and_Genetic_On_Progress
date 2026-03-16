@@ -477,6 +477,7 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
+
 ################################################################
 ################################################################
 
@@ -523,6 +524,7 @@ class GaussianModel:
 
         # --- crossover ---
         crossover_type: str = "one_point",
+        crossover_n_points: int = 2,  # n_point crossover için nokta sayısı
 
         # --- bounds (clamp YOK; bu paramlar signature'da dursun diye) ---
         opacity_bounds=(0.0, 1.0),
@@ -535,6 +537,32 @@ class GaussianModel:
         seed: int = 42,
         eval_cam_select_mode: str = "deterministic",
         restrict_to_eval_visible: bool = True,
+
+        # ============================================================
+        # ROTATING EVAL CAMERAS (NEW PARAMETER)
+        # ============================================================
+        # Her ga_cam_rotate_every genetik iterasyonda (generation) kamera seti
+        # yeniden random seçilir. 0 veya negatif = devre dışı (orijinal sabit davranış).
+        # Örnek: eval_views=6, ga_cam_rotate_every=25
+        #   -> Gen 0..24:  slot_index=0 -> seed=seed+0 ile seçilen 6 kamera
+        #   -> Gen 25..49: slot_index=1 -> seed=seed+1 ile seçilen 6 kamera
+        #   -> Gen 50..74: slot_index=2 -> seed=seed+2 ile seçilen 6 kamera
+        ga_cam_rotate_every: int = 0,
+
+        # ============================================================
+        # HISTORICAL POPULATION INIT (NEW PARAMETER)
+        # ============================================================
+        # Bu parametre aktifken initial population, mevcut state'i mutasyonla
+        # bozmak yerine geçmiş iterasyonlardan kaydedilen gerçek gaussian
+        # snapshot'larından oluşturulur.
+        #
+        # historical_snapshots: train.py tarafından doldurulup geçirilen liste.
+        #   Her eleman: {"iter": int, "xyz": Tensor[k], "s": Tensor[k], "o": Tensor[k]}
+        #   (sadece seçili idx gaussian'larının değerleri — delta DEĞİL, absolute)
+        #
+        # Yeterli snapshot yoksa kalan slotlar _rand_individual() ile doldurulur.
+        # Snapshot'lar delta individual'a çevrilir: d_xyz = snap_xyz - current_xyz0
+        historical_snapshots: list = None,
 
         # --- progress info ---
         progress_cur: int = 0,
@@ -575,6 +603,12 @@ class GaussianModel:
         1) ga_variant="population": klasik GA (population + tournament + elitism)
         2) ga_variant="genetic2": pop yok; base'ten 2 mutation + 1 crossover üret,
         base'ten iyi olanı commit et, base güncellenir.
+
+        NOT (ga_cam_rotate_every):
+        ga_cam_rotate_every > 0 ise, her ga_cam_rotate_every generation'da bir
+        kamera seti yeniden seçilir. Seçim deterministik olarak seed + slot_index
+        ile yapılır; böylece aynı run iki kez çalıştırıldığında sonuçlar
+        tekrarlanabilir olur.
 
         Not: Clamp kaldırıldı. Sadece nan_to_num ile güvenlik var.
         """
@@ -730,42 +764,75 @@ class GaussianModel:
                         raise
 
         # ============================================================
-        # EVAL CAMERA SELECTION (same principle)
+        # EVAL CAMERA SELECTION
         # ============================================================
-        def _pick_eval_cam_ids():
+        # _pick_eval_cam_ids: belirli bir slot_seed ile eval kameralarını seçer.
+        # slot_seed = seed + slot_index, böylece her rotate döneminde
+        # farklı ama tekrarlanabilir bir kamera seti elde edilir.
+        def _pick_eval_cam_ids_for_slot(slot_seed: int):
+            """
+            Verilen slot_seed ile eval kameralarını seç ve liste olarak döndür.
+
+            eval_cam_select_mode değerlerine göre davranış:
+              "random_one" / "one_random" / "rand1"
+                  → 1 adet random kamera (eski davranış)
+              "random" / "random_n"
+                  → eval_views adet random kamera, tekrarsız (replacement=False)
+                  → slot_seed değişince farklı ama tekrarlanabilir set
+              "uniform"
+                  → kameraları eşit aralıklarla deterministik seç
+                  → rotate aktifken slot_seed ile offset kaydırılır
+            """
+            slot_g = torch.Generator(device=device)
+            slot_g.manual_seed(int(slot_seed))
+
             mode = str(eval_cam_select_mode).lower()
             if M <= 0:
                 return []
 
-            if mode in ["random", "random_one", "one_random", "rand1"]:
-                rid = int(torch.randint(0, M, (1,), generator=g, device=device).item())
-                return rid
+            # ── Sadece 1 random kamera ──
+            if mode in ["random_one", "one_random", "rand1"]:
+                rid = int(torch.randint(0, M, (1,), generator=slot_g, device=device).item())
+                return [rid]
 
             m = min(int(eval_views), M)
             if m <= 0:
                 return []
 
-            view_mode = str(eval_view_mode).lower()
-            if view_mode.startswith("uniform"):
+            # ── eval_views adet random kamera, tekrarsız ──
+            # "random" artık eval_views kadar kamera seçiyor
+            if mode in ["random", "random_n"]:
+                perm = torch.randperm(M, generator=slot_g, device=device)
+                return perm[:m].tolist()
+
+            # ── Uniform deterministik seçim ──
+            # slot_seed'den tamamen bağımsız: her zaman aynı kamera seti.
+            # ga_cam_rotate_every aktif olsa bile uniform modda kameralar değişmez.
+            if mode in ["uniform", "uniform_train"]:
                 if m == 1:
                     return [M // 2]
                 step = max(1, (M - 1) // (m - 1))
-                offset = 0
-                return [min(offset + i * step, M - 1) for i in range(m)]
+                return [min(i * step, M - 1) for i in range(m)]
 
-            return torch.randint(0, M, (m,), generator=g, device=device).tolist()
-        
-        
+            # ── Fallback: eval_views adet random ──
+            perm = torch.randperm(M, generator=slot_g, device=device)
+            return perm[:m].tolist()
 
+        # İlk slot (slot_index=0) için kamera setini seç — başlangıç noktası
+        _rotate_enabled = int(ga_cam_rotate_every) > 0
+        _rotate_every   = int(ga_cam_rotate_every) if _rotate_enabled else 0
 
+        # Başlangıç kamera seti: slot 0
+        fixed_eval_cam_ids = _pick_eval_cam_ids_for_slot(int(seed) + 0)
+        fixed_eval_cam_ids = [int(c) for c in fixed_eval_cam_ids]
+        eval_cam_id_list = fixed_eval_cam_ids  # başlangıçta slot-0 seti aktif
+        print(f"[GA] Initial eval cams (slot=0): {fixed_eval_cam_ids}")
+        if _rotate_enabled:
+            print(f"[GA] Camera rotation ENABLED: new set every {_rotate_every} generations")
 
-        fixed_eval_cam_ids = _pick_eval_cam_ids()
-        fixed_eval_cam_ids = fixed_eval_cam_ids if isinstance(fixed_eval_cam_ids, (list, tuple)) else [int(fixed_eval_cam_ids)]
-        eval_cam_id_list = fixed_eval_cam_ids
-        print("[GA] Fixed eval cams:", fixed_eval_cam_ids)
         if len(eval_cam_id_list) == 0:
             return {"ga_best_loss": float("inf"), "ga_best_psnr": 0.0, "ga_applied": 0.0}
-        
+
         def _extract_render_image(pkg):
             if "render" in pkg:
                 return pkg["render"]
@@ -806,11 +873,11 @@ class GaussianModel:
             valid = valid_w & (u >= 0) & (u < W) & (v >= 0) & (v < H)
             return u, v, valid
 
-        def _compute_guided_scores_from_fixed_eval_views():
+        def _compute_guided_scores_from_cam_list(cam_id_list):
             gauss_scores = torch.zeros((N,), device=device, dtype=torch.float32)
             xyz_det = self._xyz.detach()
 
-            for ci in eval_cam_id_list:
+            for ci in cam_id_list:
                 cam = cams_local[int(ci)]
                 with torch.no_grad():
                     pkg = render_fn(cam, self, pipe, bg)
@@ -846,7 +913,7 @@ class GaussianModel:
             gauss_scores = torch.nan_to_num(gauss_scores, nan=0.0, posinf=0.0, neginf=0.0)
             return gauss_scores
 
-        def _save_guided_error_maps_if_needed(gen_idx: int):
+        def _save_guided_error_maps_if_needed(gen_idx: int, cam_id_list):
             if not bool(guided_selection):
                 return
             if not bool(guided_save_error_maps):
@@ -862,7 +929,7 @@ class GaussianModel:
             out_dir = os.path.join(str(plot_dir), str(guided_error_dir), tag_name)
             os.makedirs(out_dir, exist_ok=True)
 
-            for ci in eval_cam_id_list:
+            for ci in cam_id_list:
                 cam = cams_local[int(ci)]
                 with torch.no_grad():
                     pkg = render_fn(cam, self, pipe, bg)
@@ -887,7 +954,9 @@ class GaussianModel:
                 _safe_del(pkg, img, gt, err_map, high_mask, masked_gt)
 
         # ============================================================
-        # UNION VISIBILITY (same principle)
+        # UNION VISIBILITY — başlangıç slot kameralarına göre hesaplanır.
+        # Kamera seti dönerken visibility'yi yeniden hesaplamıyoruz;
+        # gaussian seçim havuzu bu ilk hesaplama üzerinden sabit kalır.
         # ============================================================
         eval_union_vis = None
         for ci in eval_cam_id_list:
@@ -921,9 +990,6 @@ class GaussianModel:
         # ============================================================
         # BUILD INDEX POOL (same principle)
         # ============================================================
-        # ============================================================
-        # BUILD INDEX POOL (same principle)
-        # ============================================================
         if select_mode == "eval_visible":
             pool = torch.where(eval_union_vis)[0]
         elif select_mode == "visible" and visibility_filter is not None:
@@ -949,7 +1015,7 @@ class GaussianModel:
             perm = torch.randperm(pool.numel(), generator=g, device=device)
             idx = pool[perm[:k]]
         else:
-            guided_scores = _compute_guided_scores_from_fixed_eval_views()
+            guided_scores = _compute_guided_scores_from_cam_list(eval_cam_id_list)
             guided_scores_pool = guided_scores[pool].float()
             guided_scores_pool = torch.nan_to_num(
                 guided_scores_pool, nan=0.0, posinf=0.0, neginf=0.0
@@ -995,10 +1061,7 @@ class GaussianModel:
             print(f"[GA] Guided selection active | selected={int(idx.numel())} / pool={int(pool.numel())}")
 
         # ============================================================
-        # ERROR-MAP GUIDED POOL (Yöntem 1: screenspace coverage)
-        # Orijinal idx'i error haritasından gelen top-k Gaussian'larla
-        # değiştirir. Eğer hesaplama başarısız olursa (None dönerse)
-        # orijinal rastgele idx aynen kullanılır — sıfır risk.
+        # ERROR-MAP GUIDED POOL
         # ============================================================
         if _ERROR_GUIDE_AVAILABLE:
             try:
@@ -1020,7 +1083,6 @@ class GaussianModel:
                     device           = device,
                 )
                 if _error_pool is not None and _error_pool.numel() > 0:
-                    # Error-guided pool'u kullan; k ve idx'i güncelle
                     idx = _error_pool.to(device=device, dtype=torch.long)
                     k   = int(idx.shape[0])
                     print(f"[ErrorMapGuide] ✅ Guided pool aktif: {k} Gaussian seçildi")
@@ -1028,7 +1090,6 @@ class GaussianModel:
                     print("[ErrorMapGuide] ⚠️  Guided pool None/boş, orijinal rastgele idx kullanılıyor")
             except Exception as _eg_exc:
                 print(f"[ErrorMapGuide] ⚠️  Hata ({_eg_exc}), orijinal idx korunuyor")
-        # ============================================================
 
         # ============================================================
         # SNAPSHOT ORIGINALS (DETACHED)
@@ -1059,7 +1120,7 @@ class GaussianModel:
         sigma_o_gpu  = _safe_std(o0,  dim=0).to(device=device, dtype=o0.dtype) if o0 is not None else None
 
         # ============================================================
-        # GRADIENT-AWARE u_i (same principle; safe defaults)
+        # GRADIENT-AWARE u_i
         # ============================================================
         print("🧬 Computing gradient-aware mutation strengths...")
         u_xyz_gpu = torch.ones((k,), device=device, dtype=torch.float32) * 0.5
@@ -1088,7 +1149,7 @@ class GaussianModel:
                 u_xyz_gpu = torch.nan_to_num(u_xyz_gpu, nan=0.5, posinf=1.0, neginf=0.0)
                 _safe_del(acc_i, den_i, gmag, h, mu, sd, z)
 
-        # scaling (optional; senin class'ta yoksa default kalır)
+        # scaling
         if hasattr(self, "scaling_gradient_accum") and hasattr(self, "denom"):
             acc_s = getattr(self, "scaling_gradient_accum")
             den = getattr(self, "denom")
@@ -1110,7 +1171,7 @@ class GaussianModel:
                 u_scaling_gpu = torch.nan_to_num(u_scaling_gpu, nan=0.5, posinf=1.0, neginf=0.0)
                 _safe_del(acc_si, den_i, gmag_s, h_s, mu_s, sd_s, z_s)
 
-        # opacity (optional; senin class'ta yoksa default kalır)
+        # opacity
         if hasattr(self, "opacity_gradient_accum") and hasattr(self, "denom"):
             acc_o = getattr(self, "opacity_gradient_accum")
             den = getattr(self, "denom")
@@ -1170,7 +1231,7 @@ class GaussianModel:
             _o_amp = torch.zeros(o_shape, device=device, dtype=o0.dtype)
             _o_delta = torch.zeros(o_shape, device=device, dtype=o0.dtype)
 
-        # ----------------- MUTATION OPERATORS (same principle) -----------------
+        # ----------------- MUTATION OPERATORS -----------------
         def _mut_xyz_inplace(x: torch.Tensor, mut_rate: float, std_mult: float = 1.0):
             if mut_rate <= 0.0:
                 return
@@ -1190,7 +1251,7 @@ class GaussianModel:
 
             _xyz_delta.copy_(_xyz_noise)
             _xyz_delta.mul_(_xyz_amp)
-            _xyz_delta.mul_(0.1) #mutasyon gücünü düşürüyorum 0.1 ile çarparak
+            _xyz_delta.mul_(0.1)
             _xyz_delta.mul_(_xyz_mask.to(dtype=x.dtype))
 
             x.add_(_xyz_delta)
@@ -1243,7 +1304,7 @@ class GaussianModel:
 
             _s_delta.copy_(_s_noise)
             _s_delta.mul_(_s_amp)
-            _s_delta.mul_(0.1) #mutasyon gücünü düşürüyorum 0.1 ile çarparak
+            _s_delta.mul_(0.1)
             _s_delta.mul_(_s_mask.to(dtype=x.dtype))
 
             x.add_(_s_delta)
@@ -1275,14 +1336,14 @@ class GaussianModel:
 
             _o_delta.copy_(_o_noise)
             _o_delta.mul_(_o_amp)
-            _o_delta.mul_(0.1) #mutasyon gücünü düşürüyorum 0.1 ile çarparak
+            _o_delta.mul_(0.1)
             _o_delta.mul_(_o_mask.to(dtype=x.dtype))
 
             x.add_(_o_delta)
             x.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
 
         # ============================================================
-        # APPLY/REVERT (same principle)
+        # APPLY/REVERT
         # ============================================================
         idx_long = idx.to(device=device, dtype=torch.long)
 
@@ -1315,7 +1376,7 @@ class GaussianModel:
                 self._opacity.data.index_copy_(0, idx_long, o0.to(dtype=self._opacity.dtype, device=device))
 
         # ============================================================
-        # LOSS+PSNR for selected cams and one individual (same principle)
+        # LOSS+PSNR for selected cams and one individual
         # ============================================================
         def _compute_loss_psnr_for_cam(ci, ind) -> Tuple[float, float]:
             cam_list = ci if isinstance(ci, (list, tuple)) else [int(ci)]
@@ -1338,7 +1399,7 @@ class GaussianModel:
             return total_L / m_, total_P / m_
 
         # ============================================================
-        # PIECEWISE RATES (same principle)
+        # PIECEWISE RATES
         # ============================================================
         if use_piecewise_rates:
             if not (0.0 < float(ga_phase1) < float(ga_phase2) < 1.0):
@@ -1356,7 +1417,7 @@ class GaussianModel:
                 return float(ga_mut_end), float(ga_cross_end)
 
         # ============================================================
-        # INDIVIDUAL OPS (same principle)
+        # INDIVIDUAL OPS
         # ============================================================
         def _make_zero_ind() -> Dict[str, torch.Tensor]:
             d = {"d_xyz": torch.zeros((k, 3), device=device, dtype=xyz0.dtype)}
@@ -1378,45 +1439,28 @@ class GaussianModel:
             return d
 
         def _mutate(d: Dict[str, torch.Tensor], mr: float, std_mult: float = 1.0) -> Dict[str, torch.Tensor]:
-            # non-inplace (ama tensorlar zaten child dict'te)
             return _mutate_inplace_dict(d, mr, std_mult=std_mult)
 
-        # --- crossover operators (same principle) ---
+        # --- crossover operators ---
         def _gauss_uniform_crossover(p1, p2, prob: float = 0.5):
-            "her bir gauss'u seçerken ne olacağı yazı tura ile belirleniyor gibi düşün"
-            """
-            Gaussian-wise uniform crossover:
-            For each gaussian i in [0..k-1], choose entire DNA block from parent A or B.
-            This preserves gaussian integrity: xyz/s/opac for the same gaussian come from same parent.
-            """
             child1, child2 = {}, {}
-
-            # One coin flip per gaussian (k,1) -> broadcast to (k,3), (k,1), ...
             base_mask = (torch.rand((k, 1), device=device, generator=g) < float(prob))
-
             for kk in p1.keys():
                 a = p1[kk]
                 b = p2[kk]
-
-                # Fallback if shapes don't match expected (shouldn't happen in your setup)
                 if (a.shape != b.shape) or (a.ndim < 1) or (a.shape[0] != k):
                     child1[kk] = a.clone()
                     child2[kk] = b.clone()
                     continue
-
-                # Broadcast mask to tensor ndim
                 if a.ndim == 1:
-                    m = base_mask.view(k)  # (k,)
+                    m = base_mask.view(k)
                 else:
-                    m = base_mask.view(k, *([1] * (a.ndim - 1)))  # (k,1,1,...)
-
+                    m = base_mask.view(k, *([1] * (a.ndim - 1)))
                 child1[kk] = torch.where(m, a, b).clone()
                 child2[kk] = torch.where(m, b, a).clone()
-
             del base_mask
             return child1, child2
 
-        # --- crossover operators (same principle) ---
         def _one_point_crossover(p1, p2):
             if k <= 1:
                 child1 = {}
@@ -1440,42 +1484,83 @@ class GaussianModel:
                     child2[kk] = b.clone()
             return child1, child2
 
+        def _n_point_crossover(p1, p2, n_points: int):
+            """
+            N-point crossover: gaussian dizisi (k adet) üzerinde n_points adet
+            rastgele kesim noktası seçilir. Bölümler sırayla iki ebeveyn arasında
+            değiştirilir.
+
+            Örnek n_points=3, k=10, kesimler=[2,5,8]:
+              child1 = p1[0:2] | p2[2:5] | p1[5:8] | p2[8:10]
+              child2 = p2[0:2] | p1[2:5] | p2[5:8] | p1[8:10]
+            """
+            if k <= 1 or n_points <= 0:
+                return _one_point_crossover(p1, p2)
+
+            # En fazla k-1 nokta seçilebilir
+            actual_n = min(n_points, k - 1)
+
+            # Rastgele kesim noktaları (sıralı, tekrarsız)
+            perm = torch.randperm(k - 1, generator=g, device=device)[:actual_n]
+            cut_points = sorted((perm + 1).tolist())  # [1, k-1] aralığında
+
+            # Segment maski: her gaussian için hangi ebeveynden alınacağı
+            # segment 0 → p1, segment 1 → p2, segment 2 → p1, ...
+            mask = torch.zeros(k, dtype=torch.bool, device=device)
+            use_p2 = False
+            prev = 0
+            for cp in cut_points:
+                if use_p2:
+                    mask[prev:cp] = True
+                prev = cp
+                use_p2 = not use_p2
+            if use_p2:
+                mask[prev:] = True
+
+            child1 = {}
+            child2 = {}
+            for kk in p1.keys():
+                a = p1[kk]
+                b = p2[kk]
+                if a.ndim >= 1 and a.shape[0] == k and b.ndim >= 1 and b.shape[0] == k:
+                    m = mask.view(k, *([1] * (a.ndim - 1)))
+                    child1[kk] = torch.where(m, b, a).clone()
+                    child2[kk] = torch.where(m, a, b).clone()
+                else:
+                    child1[kk] = a.clone()
+                    child2[kk] = b.clone()
+            return child1, child2
+
         def _mean_crossover(p1, p2):
             child1 = {}
             child2 = {}
             for kk in p1.keys():
-                # küçük gürültü, scale için safe_std
                 noise1 = torch.randn_like(p1[kk], generator=g) * 0.1
                 child1[kk] = (0.5 * (p1[kk] + p2[kk]) + noise1 * _safe_std(p1[kk])).clone()
-
                 noise2 = torch.randn_like(p2[kk], generator=g) * 0.1
                 child2[kk] = (0.5 * (p1[kk] + p2[kk]) + noise2 * _safe_std(p2[kk])).clone()
-
                 del noise1, noise2
             return child1, child2
 
         def _do_crossover(p1, p2):
             ct = str(crossover_type).lower()
-
             if ct in ["uniform", "gauss_uniform", "gaussian_uniform"]:
-                # prob can be exposed as an argument if you want
                 return _gauss_uniform_crossover(p1, p2, prob=0.5)
-
             if ct == "one_point":
                 return _one_point_crossover(p1, p2)
-
+            if ct in ["n_point", "npoint", "multi_point"]:
+                n = max(1, int(crossover_n_points))
+                return _n_point_crossover(p1, p2, n)
             if ct == "mean":
                 return _mean_crossover(p1, p2)
-
-            # fallback: uniform is usually safer than noisy mean
             return _gauss_uniform_crossover(p1, p2, prob=0.5)
 
-        # rebase helper (same principle)
+        # rebase helper
         def _sub_ind(a: Dict[str, torch.Tensor], b: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
             return {kk: (a[kk] - b[kk]).detach().clone() for kk in a.keys()}
 
         # ============================================================
-        # TOURNAMENT SELECTION (same principle)
+        # TOURNAMENT SELECTION
         # ============================================================
         def _tournament_selection(scored_population, k_tournament):
             tournament_size = min(int(k_tournament), len(scored_population))
@@ -1506,6 +1591,36 @@ class GaussianModel:
         print(f"   Generations: {int(ga_generations)}")
         print(f"   Selected Gaussians: {k}")
         print(f"   GPU: {alloc_mem:.2f}GB / {total_mem:.2f}GB")
+        if _rotate_enabled:
+            print(f"   Cam rotate: every {_rotate_every} gens")
+
+        # ============================================================
+        # HELPER: kamera setini generation indexine göre belirle
+        # ============================================================
+        def _get_cam_ids_for_gen(gen_idx: int):
+            """
+            ga_cam_rotate_every > 0 ise her 'ga_cam_rotate_every' gen'de
+            yeni bir kamera seti döner; aksi halde başlangıçta seçilen
+            sabit kamera seti kullanılır.
+            """
+            if not _rotate_enabled:
+                return fixed_eval_cam_ids  # sabit, orijinal davranış
+
+            slot_index = int(gen_idx) // _rotate_every
+            slot_seed  = int(seed) + slot_index
+            new_cams   = [int(c) for c in _pick_eval_cam_ids_for_slot(slot_seed)]
+
+            # Slot sınırında log bas — gerçekten değişti mi kontrol et
+            if int(gen_idx) % _rotate_every == 0:
+                actually_changed = (new_cams != fixed_eval_cam_ids)
+                if actually_changed:
+                    print(f"\n🔄 [GA] Gen {gen_idx}: kamera seti değişti "
+                          f"(slot={slot_index}, seed={slot_seed}) -> {new_cams}")
+                else:
+                    print(f"\n🔒 [GA] Gen {gen_idx}: slot={slot_index} ama kamera "
+                          f"seti sabit (uniform mod) -> {new_cams}")
+
+            return new_cams
 
         # ============================================================
         # VARIANT: GENETIC2 (NO POPULATION)
@@ -1515,7 +1630,6 @@ class GaussianModel:
             best_loss = float("inf")
             best_psnr = 0.0
             best_ind = None
-
 
             gen_bar = tqdm(
                 range(int(ga_generations)),
@@ -1527,25 +1641,26 @@ class GaussianModel:
             )
 
             for _gen in gen_bar:
-                _save_guided_error_maps_if_needed(_gen)
+                # ── Kamera setini al (rotate varsa dinamik, yoksa sabit) ──
+                gen_cam_id = _get_cam_ids_for_gen(_gen)
+                _save_guided_error_maps_if_needed(_gen, gen_cam_id)
+
                 if use_piecewise_rates:
                     mut_rate_gen, cross_rate_gen = _piecewise_rates(_gen, int(ga_generations))
                 else:
                     mut_rate_gen = float(mutation_rate)
                     cross_rate_gen = float(crossover_rate)
 
-                gen_cam_id = fixed_eval_cam_ids
-
                 # base (zero)
                 base_ind = _make_zero_ind()
                 base_loss, base_psnr = _compute_loss_psnr_for_cam(gen_cam_id, base_ind)
                 del base_ind
 
-                # mutant A (from zero)
+                # mutant A
                 candA = _make_zero_ind()
                 _mutate_inplace_dict(candA, mut_rate_gen, std_mult=float(genetic2_std_mult))
 
-                # mutant B (from zero)
+                # mutant B
                 candB = _make_zero_ind()
                 _mutate_inplace_dict(candB, mut_rate_gen, std_mult=float(genetic2_std_mult))
 
@@ -1555,7 +1670,6 @@ class GaussianModel:
                 else:
                     candC = _clone_ind(candA)
 
-                # (opsiyonel) child'a da ufak mutasyon
                 _mutate_inplace_dict(candC, mut_rate_gen, std_mult=float(genetic2_std_mult))
 
                 # eval
@@ -1575,14 +1689,12 @@ class GaussianModel:
                     committed_any = True
                     print(f"  ✅ GA2 Gen {_gen}: BEST_PSNR={bestP:.2f} | loss {base_loss:.6f} → {bestL:.6f}")
 
-                    # new base snapshot
                     xyz0 = self._xyz[idx].detach().clone()
                     if s0 is not None:
                         s0 = self._scaling[idx].detach().clone()
                     if o0 is not None:
                         o0 = self._opacity[idx].detach().clone()
 
-                    # update sigmas
                     sigma_xyz_temp = _safe_std(xyz0, dim=0).view(1, 3).expand(k, 3)
                     sigma_xyz_scaled.copy_((sigma_xyz_temp * extent).detach())
                     del sigma_xyz_temp
@@ -1616,6 +1728,7 @@ class GaussianModel:
                         "ga2/mut_rate": float(mut_rate_gen),
                         "ga2/cross_rate": float(cross_rate_gen),
                         "ga2/std_mult": float(genetic2_std_mult),
+                        "ga2/cam_slot": int(_gen) // _rotate_every if _rotate_enabled else 0,
                     }, step=ga_step)
 
                 if _gen > 0 and (_gen % 2 == 0):
@@ -1644,7 +1757,6 @@ class GaussianModel:
                     f"\n   OOM Count: {oom_count}"
                 )
 
-            # cleanup
             try:
                 del best_ind
             except:
@@ -1674,7 +1786,7 @@ class GaussianModel:
             }
 
         # ============================================================
-        # VARIANT: POPULATION GA (original principle)
+        # VARIANT: POPULATION GA
         # ============================================================
         ga_generations = int(ga_generations)
 
@@ -1691,15 +1803,99 @@ class GaussianModel:
         print(f"   Elite: {elite_n} ({100.0*elite_n/current_pop_size:.1f}%)")
         print(f"   Tournament K: {current_tournament_k}")
 
-        # initial population
         def _rand_individual() -> Dict[str, torch.Tensor]:
             d = _make_zero_ind()
             init_mr = 0.03
             _mutate_inplace_dict(d, init_mr, std_mult=1.0)
             return d
 
+        # ============================================================
+        # HISTORICAL SNAPSHOT → INDIVIDUAL DÖNÜŞÜMÜ
+        # ============================================================
+        # Snapshot absolute değerler saklıyor (xyz, s, o).
+        # GA individual = delta, yani (snapshot - current_state).
+        # idx aynı olmalı; snapshot train.py'de idx belirlendikten SONRA
+        # kaydedildiği için burada idx ile indexliyoruz.
+        def _snapshot_to_individual(snap: dict) -> Dict[str, torch.Tensor]:
+            """
+            snap: {"iter": int, "xyz": Tensor[N], "s": Tensor[N], "o": Tensor[N]}
+            Sadece idx gaussian'larının değerlerini çekip delta'ya çevirir.
+            """
+            d = _make_zero_ind()
+            try:
+                snap_xyz = snap["xyz"][idx].to(device=device, dtype=xyz0.dtype)
+                d["d_xyz"] = (snap_xyz - xyz0).detach().clone()
+                d["d_xyz"] = torch.nan_to_num(d["d_xyz"], nan=0.0, posinf=0.0, neginf=0.0)
+            except Exception as e:
+                print(f"[HistPop] xyz delta hatası: {e}, sıfır kullanılıyor")
+
+            if has_s and "s" in snap and snap["s"] is not None:
+                try:
+                    snap_s = snap["s"][idx].to(device=device, dtype=s0.dtype)
+                    d["d_s"] = (snap_s - s0).detach().clone()
+                    d["d_s"] = torch.nan_to_num(d["d_s"], nan=0.0, posinf=0.0, neginf=0.0)
+                except Exception as e:
+                    print(f"[HistPop] s delta hatası: {e}, sıfır kullanılıyor")
+
+            if has_o and "o" in snap and snap["o"] is not None:
+                try:
+                    snap_o = snap["o"][idx].to(device=device, dtype=o0.dtype)
+                    d["d_o"] = (snap_o - o0).detach().clone()
+                    d["d_o"] = torch.nan_to_num(d["d_o"], nan=0.0, posinf=0.0, neginf=0.0)
+                except Exception as e:
+                    print(f"[HistPop] o delta hatası: {e}, sıfır kullanılıyor")
+
+            return d
+
+        # ============================================================
+        # POPULATION OLUŞTUR
+        # ============================================================
         print("🔧 Generating initial population...")
-        population = [_rand_individual() for _ in range(current_pop_size)]
+
+        use_hist = (
+            historical_snapshots is not None
+            and len(historical_snapshots) > 0
+        )
+
+        if use_hist:
+            # Snapshot'ları en yeni → en eski sırayla sırala
+            sorted_snaps = sorted(
+                historical_snapshots,
+                key=lambda s: s["iter"],
+                reverse=True
+            )
+            n_snaps = len(sorted_snaps)
+            print(f"[HistPop] {n_snaps} snapshot mevcut, "
+                  f"pop_size={current_pop_size} için kullanılıyor.")
+            print(f"[HistPop] Snapshot iter'ları: "
+                  f"{[s['iter'] for s in sorted_snaps]}")
+
+            population = []
+            for i in range(current_pop_size):
+                if i < n_snaps:
+                    snap = sorted_snaps[i]
+                    # Snapshot'ın boyutu mevcut N ile uyuşmayabilir
+                    # (densify sonrası N büyümüş olabilir) — kontrol et
+                    snap_n = snap["xyz"].shape[0] if snap["xyz"] is not None else 0
+                    if snap_n != N:
+                        print(f"[HistPop] ⚠️  Snap iter={snap['iter']} boyutu "
+                              f"{snap_n} != mevcut N={N}, mutasyonla dolduruluyor")
+                        population.append(_rand_individual())
+                    else:
+                        ind = _snapshot_to_individual(snap)
+                        population.append(ind)
+                        print(f"[HistPop] Slot {i} ← iter={snap['iter']}")
+                else:
+                    # Yeterli snapshot yok → mutasyonla doldur
+                    population.append(_rand_individual())
+
+            hist_used = min(n_snaps, current_pop_size)
+            rand_used = current_pop_size - hist_used
+            print(f"[HistPop] ✅ {hist_used} snapshot + {rand_used} mutasyon ile pop oluşturuldu")
+        else:
+            # Orijinal davranış: tamamen mutasyonla
+            population = [_rand_individual() for _ in range(current_pop_size)]
+
         _clear_cache_aggressive()
 
         committed_any = False
@@ -1719,15 +1915,16 @@ class GaussianModel:
         for _gen in gen_bar:
             if len(population) != current_pop_size:
                 population = population[:current_pop_size]
-            _save_guided_error_maps_if_needed(_gen)
+
+            # ── Kamera setini al (rotate varsa dinamik, yoksa sabit) ──
+            gen_cam_id = _get_cam_ids_for_gen(_gen)
+            _save_guided_error_maps_if_needed(_gen, gen_cam_id)
 
             if use_piecewise_rates:
                 mut_rate_gen, cross_rate_gen = _piecewise_rates(_gen, ga_generations)
             else:
                 mut_rate_gen = float(mutation_rate)
                 cross_rate_gen = float(crossover_rate)
-
-            gen_cam_id = fixed_eval_cam_ids
 
             # base (zero)
             try:
@@ -1773,14 +1970,12 @@ class GaussianModel:
                 committed_any = True
                 print(f"  ✅ Gen {_gen}: BEST_PSNR={best_gen_psnr:.2f} | loss {base_loss:.6f} → {best_gen_loss:.6f}")
 
-                # new base snapshot
                 xyz0 = self._xyz[idx].detach().clone()
                 if s0 is not None:
                     s0 = self._scaling[idx].detach().clone()
                 if o0 is not None:
                     o0 = self._opacity[idx].detach().clone()
 
-                # update sigmas
                 sigma_xyz_temp = _safe_std(xyz0, dim=0).view(1, 3).expand(k, 3)
                 sigma_xyz_scaled.copy_((sigma_xyz_temp * extent).detach())
                 del sigma_xyz_temp
@@ -1795,7 +1990,6 @@ class GaussianModel:
                     sigma_o.copy_(sigma_o_temp)
                     del sigma_o_temp
 
-                # rebase population around committed best
                 population = [_sub_ind(_clone_ind(ind), best_gen_ind) for (_, _, ind) in scored]
                 scored = [(L, P, population[i]) for i, (L, P, _) in enumerate(scored)]
             else:
@@ -1807,7 +2001,7 @@ class GaussianModel:
                 best_psnr = float(scored[0][1])
                 best_ind = _clone_ind(scored[0][2])
 
-            # wandb (best only)
+            # wandb
             if wandb_run is not None and len(scored) > 0:
                 ga_step = int(ga_step_base) + int(_gen)
                 wandb_run.log({
@@ -1819,6 +2013,7 @@ class GaussianModel:
                     "ga/elite_frac": float(elite_frac),
                     "ga/mut_rate": float(mut_rate_gen),
                     "ga/cross_rate": float(cross_rate_gen),
+                    "ga/cam_slot": int(_gen) // _rotate_every if _rotate_enabled else 0,
                 }, step=ga_step)
 
             # next generation (elitism)

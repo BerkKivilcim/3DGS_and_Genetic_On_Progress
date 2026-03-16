@@ -98,6 +98,101 @@ def training(dataset, opt, pipe,
         total_densify_events = int((opt.densify_until_iter - opt.densify_from_iter) // opt.densification_interval)
         total_densify_events = max(1, total_densify_events)
 
+    # ----------------------------
+    # Historical snapshot buffer
+    # ----------------------------
+    # Snapshot zamanlaması eğitimin en başında tamamen önceden hesaplanır:
+    #   1. GA hangi iterasyonlarda çalışacak? → opacity_reset_interval katları
+    #      (ve/veya ga_when=last ise son iterasyon)
+    #   2. Her GA iterasyonu için geriye pop_size adet, snapshot_interval adımlık
+    #      hangi iterasyonlarda snapshot alınacağı hesaplanır.
+    #   3. Bu iterasyonlar bir set'e alınır; training loop'ta sadece bu iterasyonlarda
+    #      snapshot kaydedilir → sıfır gereksiz kayıt.
+    #
+    # Her snapshot: {"iter": int, "xyz": Tensor[N,3], "s": Tensor[N,3], "o": Tensor[N,1]}
+    # CPU'da tutulur (GPU VRAM korunur). GA başlarken GPU'ya alınır.
+    import collections
+
+    _ga_use_hist   = bool(getattr(opt, "ga_use_historical_init", False))
+    _snap_interval = max(1, int(getattr(opt, "ga_snapshot_interval", 10)))
+    _snap_max      = max(1, int(getattr(opt, "ga_snapshot_max", 64)))
+
+    # snapshot iter → snapshot dict (CPU tensors)
+    _snapshot_store: dict = {}   # key: iter (int), value: snapshot dict
+
+    # GA'nın çalışacağı iterasyonları hesapla (opacity_reset + last)
+    def _compute_ga_iters() -> list:
+        ga_iters = []
+        _ga_enabled        = bool(getattr(opt, "ga_enabled", False))
+        _ga_when           = str(getattr(opt, "ga_when", "after")).lower()
+        _opr_interval      = int(opt.opacity_reset_interval)
+        _total_iters       = int(opt.iterations)
+        _densify_until     = int(opt.densify_until_iter)
+        _opacity_reset_mode = bool(getattr(opt, "ga_on_opacity_reset", False))
+
+        if not _ga_enabled or not _ga_use_hist:
+            return ga_iters
+
+        # opacity_reset tetiklenen iterasyonlar (train.py mantığıyla aynı)
+        if _opacity_reset_mode:
+            # GA sadece opacity_reset anında
+            it = _opr_interval
+            while it <= _densify_until:
+                ga_iters.append(it)
+                it += _opr_interval
+        elif _ga_when == "last":
+            ga_iters.append(_total_iters - 1)
+        else:
+            # densify eventlerinde — hepsini ekle (conservative: tümü)
+            _dn_interval = int(opt.densification_interval)
+            _dn_from     = int(opt.densify_from_iter)
+            every_n      = max(1, int(getattr(opt, "ga_every_n_densify", 10)))
+            count = 0
+            it = _dn_from + _dn_interval
+            while it <= _densify_until:
+                count += 1
+                if (count % every_n) == 0:
+                    ga_iters.append(it)
+                it += _dn_interval
+
+        return sorted(set(ga_iters))
+
+    # Her GA iterasyonu için gereken snapshot iterasyonlarını hesapla
+    def _compute_snapshot_iters(ga_iters: list) -> set:
+        needed = set()
+        for ga_it in ga_iters:
+            for i in range(_snap_max):
+                snap_it = ga_it - i * _snap_interval
+                if snap_it >= 1:
+                    needed.add(snap_it)
+        return needed
+
+    _ga_iters_list   = _compute_ga_iters()
+    _snapshot_needed = _compute_snapshot_iters(_ga_iters_list)
+
+    # GA çağrısı sırasında o iterasyon için gereken snapshot listesini döndürür
+    def _get_snapshots_for_ga(current_iter: int) -> list:
+        """
+        current_iter'dan geriye snap_max adet, snap_interval adımlık
+        snapshot'ları döndürür. Mevcut olmayanlar atlanır (hibrit → gaussian_model
+        tarafında mutasyonla doldurulacak).
+        Dönen liste: yeni → eski sıralı (index 0 = en yakın geçmiş).
+        """
+        if not _ga_use_hist:
+            return None
+        result = []
+        for i in range(_snap_max):
+            snap_it = current_iter - i * _snap_interval
+            if snap_it in _snapshot_store:
+                result.append(_snapshot_store[snap_it])
+        return result if result else None
+
+    if _ga_use_hist:
+        print(f"[HistPop] Historical init AKTIF")
+        print(f"[HistPop] GA çalışacak iter'lar: {_ga_iters_list[:10]}{'...' if len(_ga_iters_list)>10 else ''}")
+        print(f"[HistPop] Snapshot alınacak iter sayısı: {len(_snapshot_needed)}")
+        print(f"[HistPop] snapshot_interval={_snap_interval}, snap_max={_snap_max}")
+
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
 
@@ -141,6 +236,15 @@ def training(dataset, opt, pipe,
     if ga_on_opacity_reset_mode:
         print("[GA MODE] ga_on_opacity_reset=True -> GA will run ONLY at opacity reset, NOT during densification.")
 
+    # -----------------------------------------------------------------------
+    # Rotating camera feature log
+    # -----------------------------------------------------------------------
+    _ga_cam_rotate_every = int(getattr(opt, "ga_cam_rotate_every", 0))
+    if _ga_cam_rotate_every > 0:
+        print(f"[GA] Rotating eval cameras ENABLED: new set every {_ga_cam_rotate_every} GA generations")
+    else:
+        print("[GA] Rotating eval cameras DISABLED (fixed camera set throughout GA)")
+
     for iteration in range(first_iter, opt.iterations + 1):
 
         # GUI connection
@@ -182,6 +286,23 @@ def training(dataset, opt, pipe,
                 network_gui.conn = None
 
         iter_start.record()
+
+        # ----------------------------
+        # Gaussian snapshot (historical init için)
+        # ----------------------------
+        # Yalnızca önceden hesaplanan _snapshot_needed set'inde olan
+        # iterasyonlarda snapshot alır — sıfır gereksiz kayıt.
+        if _ga_use_hist and (iteration in _snapshot_needed):
+            with torch.no_grad():
+                snap = {
+                    "iter": int(iteration),
+                    "xyz": gaussians._xyz.detach().cpu().clone(),
+                    "s":   gaussians._scaling.detach().cpu().clone()
+                           if hasattr(gaussians, "_scaling") else None,
+                    "o":   gaussians._opacity.detach().cpu().clone()
+                           if hasattr(gaussians, "_opacity") else None,
+                }
+            _snapshot_store[int(iteration)] = snap
 
         # LR update
         gaussians.update_learning_rate(iteration)
@@ -311,9 +432,12 @@ def training(dataset, opt, pipe,
                     crossover_rate=float(getattr(opt, "ga_crossover_rate", 0.7)),
                     mutation_rate=float(getattr(opt, "ga_mutation_rate", 0.15)),
                     crossover_type=str(getattr(opt, "ga_crossover_type", "one_point")),
+                    crossover_n_points=int(getattr(opt, "ga_crossover_n_points", 2)),
                     eval_views=int(getattr(opt, "ga_eval_views", 1)),
                     eval_view_mode=str(getattr(opt, "ga_eval_view_mode", "uniform_train")),
                     eval_cam_select_mode=str(getattr(opt, "ga_eval_cam_select_mode", "deterministic")),
+                    # ── YENİ PARAMETRE ──
+                    ga_cam_rotate_every=int(getattr(opt, "ga_cam_rotate_every", 0)),
                     seed=int(getattr(opt, "seed", 42)),
                     use_piecewise_rates=bool(getattr(opt, "use_piecewise_rates", True)),
                     ga_phase1=float(getattr(opt, "ga_phase1", 0.30)),
@@ -338,6 +462,8 @@ def training(dataset, opt, pipe,
                     guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
                     guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
                     guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
+                    # ── YENİ PARAMETRE ──
+                    historical_snapshots=_get_snapshots_for_ga(iteration),
                 )
 
                 if stats_last is not None:
@@ -424,7 +550,7 @@ def training(dataset, opt, pipe,
                             guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
                             guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
                             guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
-
+                            historical_snapshots=_get_snapshots_for_ga(iteration),
                         )
 
                     # densify itself
@@ -466,6 +592,7 @@ def training(dataset, opt, pipe,
                             guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
                             guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
                             guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
+                            historical_snapshots=_get_snapshots_for_ga(iteration),
                         )
 
                         # GA AFTER
@@ -496,6 +623,7 @@ def training(dataset, opt, pipe,
                             guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
                             guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
                             guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
+                            historical_snapshots=_get_snapshots_for_ga(iteration),
                         )
 
                         # W&B log
@@ -546,9 +674,12 @@ def training(dataset, opt, pipe,
                                 crossover_rate=float(getattr(opt, "ga_crossover_rate", 0.7)),
                                 mutation_rate=float(getattr(opt, "ga_mutation_rate", 0.15)),
                                 crossover_type=str(getattr(opt, "ga_crossover_type", "one_point")),
+                    crossover_n_points=int(getattr(opt, "ga_crossover_n_points", 2)),
                                 eval_views=int(getattr(opt, "ga_eval_views", 1)),
                                 eval_view_mode=str(getattr(opt, "ga_eval_view_mode", "uniform_train")),
                                 eval_cam_select_mode=str(getattr(opt, "ga_eval_cam_select_mode", "deterministic")),
+                                # ── YENİ PARAMETRE ──
+                                ga_cam_rotate_every=int(getattr(opt, "ga_cam_rotate_every", 0)),
                                 seed=int(getattr(opt, "seed", 42)),
                                 use_piecewise_rates=bool(getattr(opt, "use_piecewise_rates", True)),
                                 ga_phase1=float(getattr(opt, "ga_phase1", 0.30)),
@@ -573,6 +704,8 @@ def training(dataset, opt, pipe,
                                 guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
                                 guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
                                 guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
+                                # ── YENİ PARAMETRE ──
+                                historical_snapshots=_get_snapshots_for_ga(iteration),
                             )
 
                             ga_applied_this_iter["it"] = int(iteration)
@@ -863,6 +996,16 @@ def maybe_run_ga_for_densify(
         ga_last_applied_state: dict,
         ga_applied_this_iter: dict,
         total_densify_events: int = 0,
+        # guided selection (forwarded)
+        guided_selection: bool = False,
+        guided_top_q: float = 0.90,
+        guided_score_pow: float = 1.0,
+        guided_mix_uniform: float = 0.0,
+        guided_save_error_maps: bool = False,
+        guided_save_every: int = 10,
+        guided_error_dir: str = "ga_guided_error_maps",
+        # historical init (forwarded)
+        historical_snapshots: list = None,
     ):
 
     if not getattr(opt, "ga_enabled", False):
@@ -932,19 +1075,24 @@ def maybe_run_ga_for_densify(
         crossover_rate=float(getattr(opt, "ga_crossover_rate", 0.7)),
         mutation_rate=float(getattr(opt, "ga_mutation_rate", 0.15)),
         crossover_type=str(getattr(opt, "ga_crossover_type", "mean")),
+        crossover_n_points=int(getattr(opt, "ga_crossover_n_points", 2)),
         tournament_k=int(getattr(opt, "tournament_k", 10)),
         elite_frac=float(getattr(opt, "elite_frac", 0.10)),
         eval_views=int(getattr(opt, "ga_eval_views", 1)),
         eval_view_mode=str(getattr(opt, "ga_eval_view_mode", "uniform_train")),
         eval_cam_select_mode=str(getattr(opt, "ga_eval_cam_select_mode", "deterministic")),
+        # ── YENİ PARAMETRE ──
+        ga_cam_rotate_every=int(getattr(opt, "ga_cam_rotate_every", 0)),
 
-        guided_selection=bool(getattr(opt, "ga_guided_selection", False)),
-        guided_top_q=float(getattr(opt, "ga_guided_top_q", 0.90)),
-        guided_score_pow=float(getattr(opt, "ga_guided_score_pow", 1.0)),
-        guided_mix_uniform=float(getattr(opt, "ga_guided_mix_uniform", 0.0)),
-        guided_save_error_maps=bool(getattr(opt, "ga_guided_save_error_maps", False)),
-        guided_save_every=int(getattr(opt, "ga_guided_save_every", 10)),
-        guided_error_dir=str(getattr(opt, "ga_guided_error_dir", "ga_guided_error_maps")),
+        guided_selection=bool(guided_selection),
+        guided_top_q=float(guided_top_q),
+        guided_score_pow=float(guided_score_pow),
+        guided_mix_uniform=float(guided_mix_uniform),
+        guided_save_error_maps=bool(guided_save_error_maps),
+        guided_save_every=int(guided_save_every),
+        guided_error_dir=str(guided_error_dir),
+        # ── YENİ PARAMETRE ──
+        historical_snapshots=historical_snapshots,
 
         seed=int(getattr(opt, "seed", 42)),
         use_piecewise_rates=bool(getattr(opt, "use_piecewise_rates", True)),

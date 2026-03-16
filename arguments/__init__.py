@@ -128,9 +128,6 @@ class OptimizationParams(ParamGroup):
             # ============================================================
             # Guided GA selection (ONLY gaussian selection becomes guided)
             # ============================================================
-            # ============================================================
-            # Guided GA selection (ONLY gaussian selection becomes guided)
-            # ============================================================
             self.ga_guided_selection = False         # master switch for guided selection
             self.ga_guided_top_q = 0.90             # top 10% error pixels
             self.ga_guided_score_pow = 1.0          # optional sharpening: 1.0 = no extra sharpening
@@ -152,6 +149,35 @@ class OptimizationParams(ParamGroup):
             self.ga_eval_view_mode = "uniform_train"  # "uniform_train" | "random_train"
             self.ga_eval_cam_select_mode = "random_one"
 
+            # ============================================================
+            # ROTATING EVAL CAMERAS (NEW FEATURE)
+            # ============================================================
+            # Her ga_cam_rotate_every genetik iterasyonda (generation) kamera seti
+            # yeniden random seçilir. 0 veya negatif = devre dışı (sabit kameralar).
+            # Örnek: ga_eval_views=6, ga_cam_rotate_every=25
+            #   -> Gen 0..24:  ilk 6 kamera seti
+            #   -> Gen 25..49: yeni rastgele 6 kamera seti
+            #   -> Gen 50..74: tekrar yeni 6 kamera seti
+            #   -> ...
+            self.ga_cam_rotate_every = 0  # 0 = devre dışı (orijinal davranış)
+
+            # ============================================================
+            # HISTORICAL POPULATION INIT (NEW FEATURE)
+            # ============================================================
+            # Aktif olduğunda GA'nın initial populasyonu mevcut state'i mutasyonla
+            # bozmak yerine geçmiş iterasyonlardan alınan gerçek gaussian
+            # snapshot'larından oluşturulur.
+            #
+            # ga_use_historical_init: True ise aktif
+            # ga_snapshot_interval:   Her kaç train iterasyonunda bir snapshot alınsın
+            #                         Örn: 10 → iter 3000, 2990, 2980, ...
+            #                         Örn: 20 → iter 3000, 2980, 2960, ...
+            # ga_snapshot_max:        Bellekte tutulacak maksimum snapshot sayısı
+            #                         (pop_size kadar ayarlamak yeterli)
+            self.ga_use_historical_init = False
+            self.ga_snapshot_interval   = 10
+            self.ga_snapshot_max        = 64
+
             # GA loop controls
             self.ga_generations = 2
             self.ga_pop_size = 16
@@ -160,7 +186,12 @@ class OptimizationParams(ParamGroup):
             self.ga_mutation_rate = 0.15
 
             # crossover type
-            self.ga_crossover_type = "one_point"  # "mean" | "one_point"
+            # "mean"      : ağırlıklı ortalama + gürültü
+            # "one_point" : tek noktadan böl/karıştır
+            # "n_point"   : N noktadan böl/karıştır (ga_crossover_n_points ile)
+            # "uniform"   : her gaussian için bağımsız %50 ihtimalle seç
+            self.ga_crossover_type     = "one_point"
+            self.ga_crossover_n_points = 2  # n_point için kesim noktası sayısı
 
             self.use_piecewise_rates = True
             self.ga_phase1 = 0.30
@@ -178,15 +209,13 @@ class OptimizationParams(ParamGroup):
             self.ga_use_tournament = False
             self.tournament_k = 3
             self.elite_frac = 0.10
-            
-
 
             # plotting
             self.ga_do_plot = False
             self.ga_plot_dir = "ga_debug"
             self.ga_plot_max_res = 1024  # -1/0 => no downsample (senin kodun buna göre davranıyorsa)
 
-            # ParamGroup -> argparse’a otomatik aktarım
+            # ParamGroup -> argparse'a otomatik aktarım
             super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
